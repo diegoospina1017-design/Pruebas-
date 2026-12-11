@@ -3,3 +3,6 @@ flask>=3.1
 requests>=2.32
 python-dotenv>=1.0
 gunicorn>=23.0
+# Notas de voz (transcripción local con Whisper). Si no las quieres, borra estas dos líneas.
+faster-whisper>=1.2
+av>=14,<17  # av 17+ aún no es compatible con faster-whisper

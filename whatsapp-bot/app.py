@@ -2,12 +2,17 @@
 
 Recibe mensajes de la API de WhatsApp Business (Cloud API de Meta) por webhook,
 se los pasa a Claude y envía la respuesta al mismo chat.
+
+Entiende: texto, fotos (y stickers), PDF, archivos de texto/CSV y notas de voz
+(las notas de voz se transcriben en este servidor con Whisper).
 """
 
+import base64
 import hashlib
 import hmac
 import logging
 import os
+import tempfile
 import threading
 from collections import OrderedDict, defaultdict, deque
 
@@ -31,16 +36,28 @@ ALLOWED_NUMBERS = {
 GRAPH_VERSION = os.environ.get("GRAPH_API_VERSION", "v21.0")
 CLAUDE_MODEL = os.environ.get("BOT_MODEL", "claude-opus-5-5")
 CLAUDE_EFFORT = os.environ.get("BOT_EFFORT", "low")
-MAX_HISTORY = int(os.environ.get("MAX_HISTORY_MESSAGES", "20"))
+# Se guarda en pares (pregunta + respuesta), por eso se redondea a número par.
+MAX_HISTORY = max(2, int(os.environ.get("MAX_HISTORY_MESSAGES", "20")) // 2 * 2)
+
+# Notas de voz: modelo de Whisper local (tiny, base, small, medium...).
+WHISPER_MODEL = os.environ.get("WHISPER_MODEL", "base")
+WHISPER_LANGUAGE = os.environ.get("WHISPER_LANGUAGE", "") or None  # vacío = detectar
+SHOW_TRANSCRIPTION = os.environ.get("SHOW_TRANSCRIPTION", "true").lower() == "true"
 
 SYSTEM_PROMPT = os.environ.get(
     "SYSTEM_PROMPT",
     "Eres Claude, un asistente que conversa por WhatsApp. Responde en el idioma del "
     "usuario, de forma clara y breve, como en un chat. Usa el formato de WhatsApp "
-    "(*negrita*, _cursiva_, listas con guiones) y evita tablas y Markdown complejo.",
+    "(*negrita*, _cursiva_, listas con guiones) y evita tablas y Markdown complejo. "
+    "El usuario puede enviarte fotos, PDF y notas de voz (te llegan ya transcritas).",
 )
 
 WHATSAPP_MAX_CHARS = 4096
+IMAGE_TYPES = {"image/jpeg", "image/png", "image/gif", "image/webp"}
+TEXT_DOC_TYPES = {"text/plain", "text/csv", "application/json", "text/markdown"}
+MAX_IMAGE_BYTES = 5 * 1024 * 1024
+MAX_PDF_BYTES = 25 * 1024 * 1024
+MAX_TEXT_DOC_BYTES = 500 * 1024
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("whatsapp-bot")
@@ -54,6 +71,10 @@ locks: dict[str, threading.Lock] = defaultdict(threading.Lock)
 # Meta puede reenviar el mismo mensaje; guardamos IDs recientes para no responder dos veces.
 seen_ids: OrderedDict[str, None] = OrderedDict()
 seen_lock = threading.Lock()
+
+
+class UserFacingError(Exception):
+    """Error cuyo mensaje se le envía tal cual al usuario por WhatsApp."""
 
 
 def already_seen(message_id: str) -> bool:
@@ -75,14 +96,18 @@ def valid_signature(raw_body: bytes, header: str | None) -> bool:
     return hmac.compare_digest(expected, header.removeprefix("sha256="))
 
 
+# --- WhatsApp ---------------------------------------------------------------
+def graph_headers() -> dict:
+    return {"Authorization": f"Bearer {WHATSAPP_TOKEN}"}
+
+
 def send_whatsapp(to: str, text: str) -> None:
     url = f"https://graph.facebook.com/{GRAPH_VERSION}/{PHONE_NUMBER_ID}/messages"
-    headers = {"Authorization": f"Bearer {WHATSAPP_TOKEN}"}
     for start in range(0, len(text), WHATSAPP_MAX_CHARS):
         chunk = text[start : start + WHATSAPP_MAX_CHARS]
         resp = requests.post(
             url,
-            headers=headers,
+            headers=graph_headers(),
             json={
                 "messaging_product": "whatsapp",
                 "to": to,
@@ -96,9 +121,124 @@ def send_whatsapp(to: str, text: str) -> None:
             return
 
 
-def ask_claude(sender: str, user_text: str) -> str:
+def download_media(media_id: str, max_bytes: int) -> tuple[bytes, str]:
+    """Descarga un archivo de WhatsApp. Devuelve (contenido, mime_type)."""
+    meta = requests.get(
+        f"https://graph.facebook.com/{GRAPH_VERSION}/{media_id}",
+        headers=graph_headers(),
+        timeout=30,
+    )
+    meta.raise_for_status()
+    info = meta.json()
+    if int(info.get("file_size", 0)) > max_bytes:
+        raise UserFacingError(
+            f"El archivo es muy grande (máximo {max_bytes // (1024 * 1024)} MB)."
+        )
+    data = requests.get(info["url"], headers=graph_headers(), timeout=120)
+    data.raise_for_status()
+    if len(data.content) > max_bytes:
+        raise UserFacingError(
+            f"El archivo es muy grande (máximo {max_bytes // (1024 * 1024)} MB)."
+        )
+    mime = info.get("mime_type", "").split(";")[0].strip()
+    return data.content, mime
+
+
+# --- Notas de voz (Whisper local) -----------------------------------------------
+_whisper = None
+_whisper_lock = threading.Lock()
+
+
+def transcribe(audio: bytes) -> str:
+    global _whisper
+    try:
+        from faster_whisper import WhisperModel
+    except ImportError:
+        raise UserFacingError(
+            "Las notas de voz no están activadas en el servidor (falta instalar faster-whisper)."
+        )
+    with _whisper_lock:
+        if _whisper is None:
+            log.info("Cargando Whisper '%s' (solo la primera vez)...", WHISPER_MODEL)
+            _whisper = WhisperModel(WHISPER_MODEL, device="cpu", compute_type="int8")
+        with tempfile.NamedTemporaryFile(suffix=".ogg") as f:
+            f.write(audio)
+            f.flush()
+            segments, _ = _whisper.transcribe(f.name, language=WHISPER_LANGUAGE)
+            return " ".join(s.text.strip() for s in segments).strip()
+
+
+# --- Convertir un mensaje de WhatsApp en contenido para Claude --------------------
+def build_content(sender: str, msg: dict) -> list[dict] | None:
+    """Devuelve los bloques de contenido para Claude, o None si no hay nada que preguntar."""
+    kind = msg.get("type")
+
+    if kind == "text":
+        return [{"type": "text", "text": msg["text"]["body"]}]
+
+    if kind in ("image", "sticker"):
+        media = msg[kind]
+        data, mime = download_media(media["id"], MAX_IMAGE_BYTES)
+        if mime not in IMAGE_TYPES:
+            raise UserFacingError("No pude leer ese formato de imagen.")
+        caption = media.get("caption") or "El usuario envió esta imagen sin comentario."
+        return [
+            {
+                "type": "image",
+                "source": {
+                    "type": "base64",
+                    "media_type": mime,
+                    "data": base64.standard_b64encode(data).decode(),
+                },
+            },
+            {"type": "text", "text": caption},
+        ]
+
+    if kind == "document":
+        doc = msg["document"]
+        filename = doc.get("filename", "documento")
+        caption = doc.get("caption") or f"El usuario envió el archivo «{filename}» sin comentario."
+        mime = doc.get("mime_type", "").split(";")[0].strip()
+        if mime == "application/pdf":
+            data, _ = download_media(doc["id"], MAX_PDF_BYTES)
+            return [
+                {
+                    "type": "document",
+                    "source": {
+                        "type": "base64",
+                        "media_type": "application/pdf",
+                        "data": base64.standard_b64encode(data).decode(),
+                    },
+                    "title": filename,
+                },
+                {"type": "text", "text": caption},
+            ]
+        if mime in TEXT_DOC_TYPES:
+            data, _ = download_media(doc["id"], MAX_TEXT_DOC_BYTES)
+            text = data.decode("utf-8", errors="replace")
+            return [{"type": "text", "text": f"Archivo «{filename}»:\n\n{text}\n\n{caption}"}]
+        raise UserFacingError(
+            "Por ahora leo PDF, TXT y CSV. Si es Word o Excel, guárdalo como PDF y envíamelo."
+        )
+
+    if kind == "audio":
+        data, _ = download_media(msg["audio"]["id"], 16 * 1024 * 1024)
+        text = transcribe(data)
+        if not text:
+            raise UserFacingError("No logré entender la nota de voz. ¿Me la repites o la escribes?")
+        if SHOW_TRANSCRIPTION:
+            send_whatsapp(sender, f"🎤 _{text}_")
+        return [{"type": "text", "text": f"[Nota de voz transcrita] {text}"}]
+
+    raise UserFacingError(
+        "Puedo leer texto, fotos, PDF y notas de voz. Ese tipo de mensaje aún no lo entiendo."
+    )
+
+
+# --- Claude ---------------------------------------------------------------------
+def ask_claude(sender: str, content: list[dict]) -> str:
     history = histories[sender]
-    messages = list(history) + [{"role": "user", "content": user_text}]
+    messages = list(history) + [{"role": "user", "content": content}]
 
     response = claude.beta.messages.create(
         model=CLAUDE_MODEL,
@@ -106,6 +246,8 @@ def ask_claude(sender: str, user_text: str) -> str:
         system=SYSTEM_PROMPT,
         thinking={"type": "adaptive"},
         output_config={"effort": CLAUDE_EFFORT},
+        # Reutiliza lo ya enviado (p. ej. una foto o PDF) en las preguntas siguientes: más barato.
+        cache_control={"type": "ephemeral"},
         # Si Claude rechaza una petición por políticas, la API reintenta con otro modelo.
         betas=["server-side-fallback-2026-07-01"],
         fallbacks="default",
@@ -119,20 +261,27 @@ def ask_claude(sender: str, user_text: str) -> str:
     if not reply:
         reply = "(Sin respuesta)"
 
-    history.append({"role": "user", "content": user_text})
+    history.append({"role": "user", "content": content})
     history.append({"role": "assistant", "content": reply})
     return reply
 
 
-def handle_message(sender: str, text: str) -> None:
+def handle_message(sender: str, msg: dict) -> None:
     with locks[sender]:  # un mensaje a la vez por conversación
-        cmd = text.strip().lower()
-        if cmd in ("/reset", "/nuevo", "/borrar"):
-            histories.pop(sender, None)
-            send_whatsapp(sender, "Listo, empecé una conversación nueva.")
-            return
+        if msg.get("type") == "text":
+            cmd = msg["text"]["body"].strip().lower()
+            if cmd in ("/reset", "/nuevo", "/borrar"):
+                histories.pop(sender, None)
+                send_whatsapp(sender, "Listo, empecé una conversación nueva.")
+                return
         try:
-            reply = ask_claude(sender, text)
+            content = build_content(sender, msg)
+            reply = ask_claude(sender, content)
+        except UserFacingError as e:
+            reply = str(e)
+        except requests.RequestException:
+            log.exception("Error descargando un archivo de WhatsApp")
+            reply = "No pude descargar el archivo que enviaste. Intenta de nuevo."
         except anthropic.RateLimitError:
             log.exception("Límite de uso de la API de Claude")
             reply = "Estoy recibiendo demasiadas solicitudes. Intenta de nuevo en un momento."
@@ -142,9 +291,13 @@ def handle_message(sender: str, text: str) -> None:
         except anthropic.APIConnectionError:
             log.exception("No se pudo conectar con la API de Claude")
             reply = "No pude conectarme con Claude. Intenta de nuevo."
+        except Exception:
+            log.exception("Error inesperado procesando el mensaje")
+            reply = "Ocurrió un error inesperado. Intenta de nuevo."
         send_whatsapp(sender, reply)
 
 
+# --- Rutas --------------------------------------------------------------------
 @app.get("/webhook")
 def verify():
     """Verificación inicial del webhook que hace Meta."""
@@ -171,17 +324,9 @@ def incoming():
                 if ALLOWED_NUMBERS and sender not in ALLOWED_NUMBERS:
                     log.info("Mensaje ignorado de número no autorizado: %s", sender)
                     continue
-                if msg.get("type") != "text":
-                    threading.Thread(
-                        target=send_whatsapp,
-                        args=(sender, "Por ahora solo entiendo mensajes de texto."),
-                        daemon=True,
-                    ).start()
-                    continue
-                text = msg["text"]["body"]
                 # Respondemos a Meta de inmediato y procesamos en segundo plano,
                 # si no Meta reintenta el envío del webhook.
-                threading.Thread(target=handle_message, args=(sender, text), daemon=True).start()
+                threading.Thread(target=handle_message, args=(sender, msg), daemon=True).start()
 
     return "ok", 200
 

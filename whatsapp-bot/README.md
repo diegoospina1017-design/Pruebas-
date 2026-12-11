@@ -10,12 +10,17 @@ Tu WhatsApp ──► Meta (Cloud API) ──► webhook /webhook (este servidor
 
 **Qué hace**
 - Responde mensajes de texto con Claude (modelo `claude-opus-5-5`).
+- 📷 **Fotos y stickers:** Claude ve la imagen. El texto que escribas junto a la foto es tu pregunta.
+- 📄 **PDF, TXT y CSV:** Claude lee el archivo (PDF hasta 25 MB). Word y Excel aún no: guárdalos como PDF.
+- 🎤 **Notas de voz:** se transcriben en tu servidor con Whisper y Claude responde a lo que dijiste. El bot te muestra primero lo que entendió (`🎤 _..._`).
+- Después de enviar una foto o un PDF, puedes seguir preguntando sobre él en los mensajes siguientes.
 - Recuerda las últimas 20 entradas de cada conversación. Escribe `/reset` (o `/nuevo`) para empezar de cero.
 - Solo contesta a los números de `ALLOWED_NUMBERS`. Así nadie más gasta tu saldo.
 - Comprueba con la firma de Meta que los mensajes vienen realmente de WhatsApp.
 
 **Qué no hace (por ahora)**
-- No procesa audios, imágenes ni documentos. Responde que solo entiende texto.
+- No lee videos, ubicaciones ni contactos.
+- No responde con audio: siempre contesta por texto.
 - No es la misma conversación que tienes en claude.ai o Claude Code. Es un Claude "nuevo", sin acceso a tus archivos, Gmail, Notion, etc.
 - El historial vive en memoria y se borra si el servidor se reinicia.
 
@@ -80,6 +85,15 @@ Listo. Escríbele al número del bot desde tu WhatsApp. 🎉
 | `BOT_EFFORT` | `low` | Cuánto "piensa" Claude: `low`, `medium`, `high`. Más alto da mejores respuestas, pero más lentas y caras. |
 | `MAX_HISTORY_MESSAGES` | `20` | Cuántos mensajes recientes recuerda por chat. |
 | `SYSTEM_PROMPT` | (chat breve en el idioma del usuario) | Personalidad o instrucciones del bot. |
+| `WHISPER_MODEL` | `base` | Modelo para notas de voz: `tiny` (rápido, menos preciso), `base` o `small` (más preciso, necesita ~1 GB de RAM). |
+| `WHISPER_LANGUAGE` | (detectar) | Pon `es` para forzar español y transcribir un poco mejor. |
+| `SHOW_TRANSCRIPTION` | `true` | Si el bot te muestra la transcripción antes de responder. |
+
+### Sobre las notas de voz
+
+- La primera nota de voz tarda más: el servidor descarga el modelo de Whisper (~150 MB con `base`) desde huggingface.co. Después queda en memoria.
+- El audio no sale de tu servidor: solo el texto transcrito va a Claude.
+- En planes gratuitos con poca RAM (512 MB) usa `WHISPER_MODEL=tiny`. Si no quieres notas de voz, borra las líneas de `faster-whisper` y `av` en `requirements.txt` y el bot avisará que no están activadas.
 
 ## Problemas comunes
 
@@ -87,3 +101,5 @@ Listo. Escríbele al número del bot desde tu WhatsApp. 🎉
 - **El bot no responde:** revisa los logs del servidor. Puede que tu número no esté en `ALLOWED_NUMBERS` (sin `+`, con código de país), que el token de WhatsApp haya vencido o que no estés suscrito al campo `messages`.
 - **Error 131030 de WhatsApp:** en modo desarrollo, el número destino debe estar en la lista de destinatarios de prueba.
 - **Error 403 en `/webhook`:** el `WHATSAPP_APP_SECRET` no coincide con el de tu app.
+- **"No pude descargar el archivo":** el token de WhatsApp venció o no tiene el permiso `whatsapp_business_messaging`.
+- **El servidor se reinicia al mandar una nota de voz:** se quedó sin memoria. Usa `WHISPER_MODEL=tiny` o un plan con más RAM.
